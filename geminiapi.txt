@@ -1,0 +1,10 @@
+ 
+AIzaSyDKsKQ4a-IUeqEptXMBwRhv_Xh6sUTLSQ4
+
+| Problem         | Why It Failed                         | Fix                                     |
+| --------------- | ------------------------------------- | --------------------------------------- |
+| Wrong API key   | You used Google Cloud API key         | Use AI Studio API key                   |
+| Model not found | Wrong / old model names               | Use models from ListModels              |
+| Quota exceeded  | Cloud free tier was 0                 | AI Studio API key bypasses this         |
+| ADC errors      | Wrong library using Google Cloud auth | Use `@google/generative-ai`             |
+| Invalid auth    | You ran script without setting key    | Use `GEMINI_API_KEY="..." node gpt.mjs` |

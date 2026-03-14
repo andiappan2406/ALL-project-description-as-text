@@ -1,0 +1,1070 @@
+// server.cjs
+// Node.js WebSocket server for LocalMeet prototype
+// Run: node server.cjs
+const WebSocket = require('ws');
+
+const PORT = 8080;
+const BROADCAST_FPS = 6; // how often server pushes the latest frame to students
+const MAX_FRAME_SIZE = 500_000; // ~500KB limit for base64 string
+
+const wss = new WebSocket.Server({ port: PORT });
+console.log(`✅ Signaling server listening on ws://0.0.0.0:${PORT}`);
+
+let teacherSocket = null;
+let teacherId = null;
+let teacherLastFrame = null; // holds latest base64 frame string
+let teacherNotepad = '';     // shared notepad content
+
+const students = new Map(); // studentId => { socket, name }
+
+function broadcastToStudents(obj) {
+  const payload = JSON.stringify(obj);
+  for (const [, { socket }] of students) {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(payload);
+    }
+  }
+}
+
+function sendToTeacher(obj) {
+  if (teacherSocket && teacherSocket.readyState === WebSocket.OPEN) {
+    teacherSocket.send(JSON.stringify(obj));
+  }
+}
+
+// Periodically broadcast latest teacher frame (if any) to students
+setInterval(() => {
+  if (!teacherLastFrame) return;
+  const msg = { type: 'screen_frame', data: teacherLastFrame, ts: Date.now() };
+  broadcastToStudents(msg);
+}, Math.round(1000 / BROADCAST_FPS));
+
+wss.on('connection', (ws) => {
+  console.log('🔌 Client connected');
+
+  ws.on('message', (raw) => {
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      console.warn('⚠️ Invalid JSON from client');
+      return;
+    }
+
+    // Teacher hello
+    if (data.type === 'teacher_hello') {
+      // close previous teacher (if any)
+      if (teacherSocket && teacherSocket !== ws) {
+        try {
+          teacherSocket.send(JSON.stringify({ type: 'force_disconnect', reason: 'Another teacher joined' }));
+          teacherSocket.close();
+        } catch (e) {}
+      }
+      teacherSocket = ws;
+      teacherId = `teacher_${Date.now()}`;
+      ws.role = 'teacher';
+      console.log('👩‍🏫 Teacher connected');
+
+      // send current student list and notepad content
+      const list = Array.from(students.entries()).map(([id, { name }]) => ({ id, name }));
+      ws.send(JSON.stringify({ type: 'teacher_connected', teacherId, students: list, notepad: teacherNotepad }));
+      return;
+    }
+
+    // Student hello
+    if (data.type === 'student_hello') {
+      const sid = `student_${Date.now()}_${Math.floor(Math.random()*999)}`;
+      const name = (data.name || 'Student').slice(0, 60);
+      ws.role = 'student';
+      ws.studentId = sid;
+      ws.name = name;
+      students.set(sid, { socket: ws, name });
+      console.log(`🧑‍🎓 Student joined: ${name} (${sid})`);
+
+      // notify teacher
+      sendToTeacher({ type: 'student_joined', studentId: sid, name });
+
+      // confirm to student + send current notepad and whether teacher is present
+      ws.send(JSON.stringify({
+        type: 'student_connected',
+        studentId: sid,
+        teacherOnline: !!teacherSocket,
+        notepad: teacherNotepad
+      }));
+
+      // update teacher with full list
+      sendToTeacher({ type: 'student_list_update', students: Array.from(students.entries()).map(([id, { name }]) => ({ id, name })) });
+      return;
+    }
+
+    // Hand raise (student -> teacher)
+    if (data.type === 'hand_raise' && ws.role === 'student') {
+      const sname = ws.name || 'Student';
+      sendToTeacher({ type: 'hand_raise', studentId: ws.studentId, name: sname });
+      return;
+    }
+
+    // Chat (broadcast to all)
+    if (data.type === 'chat_message') {
+      const sender = ws.role === 'teacher' ? 'Teacher' : (ws.name || 'Student');
+      const msg = {
+        type: 'chat_message',
+        sender,
+        text: (data.text || '').slice(0, 1000),
+        timestamp: new Date().toISOString()
+      };
+      // broadcast
+      wss.clients.forEach(c => { if (c.readyState === WebSocket.OPEN) c.send(JSON.stringify(msg)); });
+      return;
+    }
+
+    // Notepad update (teacher only)
+    if (data.type === 'notepad_update' && ws.role === 'teacher') {
+      teacherNotepad = data.content || '';
+      broadcastToStudents({ type: 'notepad_update', content: teacherNotepad });
+      // also notify teacher (confirm)
+      sendToTeacher({ type: 'notepad_ack', content: teacherNotepad });
+      return;
+    }
+
+    // Screen share status messages from teacher (start/stop)
+    if ((data.type === 'screen_share_start' || data.type === 'screen_share_stop') && ws.role === 'teacher') {
+      const status = data.type === 'screen_share_start' ? 'started' : 'stopped';
+      broadcastToStudents({ type: 'screen_share_status', status });
+      if (status === 'stopped') teacherLastFrame = null;
+      return;
+    }
+
+    // Screen frame: teacher sends base64 -> server stores latest (only if size ok)
+    if (data.type === 'screen_frame' && ws.role === 'teacher') {
+      const frameStr = data.data;
+      if (!frameStr || typeof frameStr !== 'string') return;
+      if (frameStr.length > MAX_FRAME_SIZE) {
+        // Too large - ignore
+        // Optionally inform teacher to reduce quality
+        try { ws.send(JSON.stringify({ type: 'frame_too_large' })); } catch (e) {}
+        return;
+      }
+      // replace latest frame (overwrites older frames)
+      teacherLastFrame = frameStr;
+      return;
+    }
+
+    // unknown
+    console.log('❓ Unknown message type:', data.type);
+  });
+
+  ws.on('close', () => {
+    console.log('🔴 Client disconnected');
+    if (ws.role === 'teacher') {
+      console.log('👩‍🏫 Teacher left');
+      teacherSocket = null;
+      teacherId = null;
+      teacherLastFrame = null;
+      // notify students
+      broadcastToStudents({ type: 'teacher_left' });
+    } else if (ws.role === 'student') {
+      const sid = ws.studentId;
+      if (sid && students.has(sid)) {
+        const s = students.get(sid);
+        students.delete(sid);
+        sendToTeacher({ type: 'student_left', studentId: sid });
+        sendToTeacher({ type: 'student_list_update', students: Array.from(students.entries()).map(([id, { name }]) => ({ id, name })) });
+        console.log(`🧑‍🎓 Student disconnected: ${s.name}`);
+      }
+    }
+  });
+
+  ws.on('error', (err) => {
+    console.warn('Socket error:', err.message || err);
+  });
+});
+// client/src/App.js
+import React, { useEffect, useRef, useState } from 'react';
+import './App.css';
+
+/*
+  LocalMeet React client
+  - Teacher: start screen share -> captures, resizes, sends base64 frames
+  - Students: receive frames and draw to canvas
+  - Shared notepad (teacher editable)
+  - Fullscreen button for student view
+*/
+
+const SERVER_PORT = 8080;
+const TARGET_W = 640;
+const TARGET_H = 360;
+const TEACHER_FPS = 6; // teacher will try to send up to this FPS (client-side throttle)
+const SEND_INTERVAL_MS = Math.round(1000 / TEACHER_FPS);
+const FRAME_QUALITY = 0.55; // jpeg quality
+
+function App() {
+  const [serverIp, setServerIp] = useState(window.location.hostname || 'localhost');
+  const [connectionState, setConnectionState] = useState('connecting');
+  const socketRef = useRef(null); // WebSocket
+  const [role, setRole] = useState(null); // 'teacher' | 'student' | null
+  const [name, setName] = useState('');
+  const [students, setStudents] = useState([]);
+  const [notepad, setNotepad] = useState('');
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatInput, setChatInput] = useState('');
+  const [status, setStatus] = useState('Connecting to server...');
+
+  // Teacher capture refs
+  const teacherStreamRef = useRef(null);
+  const teacherVideoRef = useRef(null);
+  const teacherCanvasRef = useRef(null);
+  const teacherIntervalRef = useRef(null);
+
+  // Student display canvas
+  const studentCanvasRef = useRef(null);
+  const [isViewingScreen, setIsViewingScreen] = useState(false);
+  const [screenSharingStatus, setScreenSharingStatus] = useState('stopped'); // stopped|started
+
+  // Fullscreen
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Connect to server (single connection). Auto-reconnect disabled to keep deterministic; user can reload.
+  useEffect(() => {
+    const ws = new WebSocket(`ws://${serverIp}:${SERVER_PORT}`);
+    socketRef.current = ws;
+
+    ws.onopen = () => {
+      setConnectionState('open');
+      setStatus('Connected to server. Choose role.');
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+
+        if (data.type === 'teacher_connected') {
+          setStatus('You are recognized as teacher (server).');
+        }
+        if (data.type === 'student_connected') {
+          setStatus('You joined as student.');
+          setNotepad(data.notepad || '');
+        }
+
+        if (data.type === 'student_joined' || data.type === 'student_left' || data.type === 'student_list_update') {
+          // normalize list update
+          if (data.students) setStudents(data.students);
+          else if (data.type === 'student_joined') setStudents(prev => [...prev, { id: data.studentId, name: data.name }]);
+          else if (data.type === 'student_left') setStudents(prev => prev.filter(s => s.id !== data.studentId));
+        }
+
+        if (data.type === 'hand_raise') {
+          alert(`✋ Hand raise from ${data.name}`);
+        }
+
+        if (data.type === 'chat_message') {
+          setChatMessages(prev => [...prev, data]);
+        }
+
+        if (data.type === 'notepad_update') {
+          setNotepad(data.content || '');
+        }
+
+        if (data.type === 'screen_share_status') {
+          setScreenSharingStatus(data.status);
+          if (data.status === 'started') {
+            setIsViewingScreen(true);
+            setStatus('Teacher started sharing — receiving frames...');
+          } else {
+            setIsViewingScreen(false);
+            setStatus('Teacher stopped sharing');
+            clearStudentCanvas();
+          }
+        }
+
+        if (data.type === 'screen_frame') {
+          // students receive frames here
+          if (role === 'student') {
+            drawFrameOnStudentCanvas(data.data);
+          }
+        }
+
+        if (data.type === 'teacher_left') {
+          setStatus('Teacher has left the class.');
+          setIsViewingScreen(false);
+          clearStudentCanvas();
+        }
+
+      } catch (e) {
+        console.error('Failed parse message', e);
+      }
+    };
+
+    ws.onclose = () => {
+      setConnectionState('closed');
+      setStatus('Disconnected from server. Refresh to reconnect.');
+      stopTeacherCapture(); // ensure capture stopped
+    };
+
+    ws.onerror = (err) => {
+      console.error('Socket error', err);
+      setConnectionState('error');
+      setStatus('Connection error. Check server.');
+    };
+
+    return () => {
+      try { ws.close(); } catch (e) {}
+      stopTeacherCapture();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverIp]);
+
+  // send helper
+  const send = (obj) => {
+    const s = socketRef.current;
+    if (!s || s.readyState !== WebSocket.OPEN) return;
+    s.send(JSON.stringify(obj));
+  };
+
+  // Join actions
+  const joinAsTeacher = () => {
+    if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return alert('Not connected yet');
+    setRole('teacher');
+    send({ type: 'teacher_hello' });
+    setStatus('You are Teacher (local).');
+  };
+
+  const joinAsStudent = () => {
+    if (!name.trim()) return alert('Enter your name first');
+    if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return alert('Not connected yet');
+    setRole('student');
+    send({ type: 'student_hello', name: name.trim() });
+    setStatus('You joined as student.');
+  };
+
+  // Chat
+  const sendChat = () => {
+    if (!chatInput.trim()) return;
+    send({ type: 'chat_message', text: chatInput.trim() });
+    setChatInput('');
+  };
+
+  // Notepad (teacher edits)
+  const updateNotepad = (content) => {
+    setNotepad(content);
+    if (role === 'teacher') {
+      send({ type: 'notepad_update', content });
+    }
+  };
+
+  // Teacher: start capture
+  const startTeacherCapture = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      return alert('Screen capture not supported by this browser.');
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: 1280, height: 720 },
+        audio: false
+      });
+      teacherStreamRef.current = stream;
+
+      // create hidden video to draw frames
+      const video = document.createElement('video');
+      video.autoplay = true;
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = stream;
+      teacherVideoRef.current = video;
+
+      // offscreen canvas
+      const canvas = document.createElement('canvas');
+      canvas.width = TARGET_W;
+      canvas.height = TARGET_H;
+      teacherCanvasRef.current = canvas;
+
+      // when video ready, start interval to send frames
+      video.onloadedmetadata = () => {
+        video.play().catch(()=>{});
+        send({ type: 'screen_share_start' });
+        // clear any existing interval
+        if (teacherIntervalRef.current) {
+          clearInterval(teacherIntervalRef.current);
+        }
+        teacherIntervalRef.current = setInterval(() => {
+          captureAndSendFrame(video, canvas);
+        }, SEND_INTERVAL_MS);
+        setStatus('Screen sharing active (teacher).');
+      };
+
+      // stop capture if user stops from browser UI
+      const [track] = stream.getVideoTracks();
+      if (track) {
+        track.onended = () => {
+          stopTeacherCapture();
+        };
+      }
+    } catch (err) {
+      console.error('Screen capture error', err);
+      alert('Could not start screen capture: ' + (err.message || err));
+    }
+  };
+
+  const captureAndSendFrame = (video, canvas) => {
+    try {
+      const ctx = canvas.getContext('2d');
+      // draw scaled
+      ctx.drawImage(video, 0, 0, TARGET_W, TARGET_H);
+      // toBlob -> read as base64
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const dataUrl = reader.result; // data:image/jpeg;base64,...
+          // send frame (server will broadcast latest frame to students)
+          send({ type: 'screen_frame', data: dataUrl });
+        };
+        reader.readAsDataURL(blob);
+      }, 'image/jpeg', FRAME_QUALITY);
+    } catch (e) {
+      console.warn('captureAndSendFrame failed', e);
+    }
+  };
+
+  const stopTeacherCapture = () => {
+    if (teacherIntervalRef.current) {
+      clearInterval(teacherIntervalRef.current);
+      teacherIntervalRef.current = null;
+    }
+    if (teacherStreamRef.current) {
+      teacherStreamRef.current.getTracks().forEach(t => t.stop());
+      teacherStreamRef.current = null;
+    }
+    teacherVideoRef.current = null;
+    teacherCanvasRef.current = null;
+    send({ type: 'screen_share_stop' });
+    setStatus('Screen share stopped (teacher).');
+  };
+
+  // Student: draw received frame onto canvas
+  const drawFrameOnStudentCanvas = (dataUrl) => {
+    const canvas = studentCanvasRef.current;
+    if (!canvas) return;
+    const img = new Image();
+    img.onload = () => {
+      // ensure canvas has same size as image
+      if (canvas.width !== img.width || canvas.height !== img.height) {
+        canvas.width = img.width;
+        canvas.height = img.height;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    };
+    img.src = dataUrl;
+  };
+
+  const clearStudentCanvas = () => {
+    const canvas = studentCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  };
+
+  // student raise hand
+  const raiseHand = () => {
+    send({ type: 'hand_raise' });
+    setStatus('Hand raised.');
+  };
+
+  // fullscreen toggle for student canvas + notepad overlay
+  const toggleFullscreen = async () => {
+    const el = document.getElementById('student-screen-wrapper');
+    if (!el) return;
+    if (!document.fullscreenElement) {
+      try {
+        await el.requestFullscreen();
+        setIsFullscreen(true);
+      } catch (e) {
+        console.warn('Fullscreen failed', e);
+      }
+    } else {
+      try {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+      } catch (e) { console.warn(e); }
+    }
+  };
+
+  // UI JSX
+  return (
+    <div className="app-root">
+      <header className="app-header">
+        <h1>LocalMeet — Classroom Prototype</h1>
+        <div className="header-meta">
+          <span>{status}</span>
+        </div>
+      </header>
+
+      <main className="main-grid">
+        {/* Left column: controls */}
+        <section className="panel">
+          <h2>Connection</h2>
+          <div className="row">
+            <label>Server IP</label>
+            <input value={serverIp} onChange={(e)=>setServerIp(e.target.value)} disabled />
+            <small>Server port: {SERVER_PORT}</small>
+          </div>
+
+          {!role && (
+            <>
+              <div className="row">
+                <input placeholder="Your name (for students)" value={name} onChange={(e)=>setName(e.target.value)} />
+              </div>
+              <div className="row button-row">
+                <button onClick={joinAsStudent} disabled={connectionState !== 'open'}>Join as Student</button>
+                <button onClick={joinAsTeacher} disabled={connectionState !== 'open'}>Join as Teacher</button>
+              </div>
+            </>
+          )}
+
+          {role === 'teacher' && (
+            <>
+              <h3>Teacher Controls</h3>
+              <div className="row button-row">
+                <button onClick={() => { if (!teacherStreamRef.current) startTeacherCapture(); else stopTeacherCapture(); }}>
+                  {teacherStreamRef.current ? '⏹ Stop Screen Share' : '🖥 Start Screen Share'}
+                </button>
+                <button onClick={() => send({ type: 'screen_share_start' })}>Notify Start</button>
+                <button onClick={() => send({ type: 'screen_share_stop' })}>Notify Stop</button>
+              </div>
+
+              <div className="students-list">
+                <h4>Students ({students.length})</h4>
+                <ul>
+                  {students.map(s => <li key={s.id}>{s.name} <small>({s.id})</small></li>)}
+                </ul>
+              </div>
+            </>
+          )}
+
+          {role === 'student' && (
+            <>
+              <h3>Student Controls</h3>
+              <div className="row button-row">
+                <button onClick={raiseHand}>✋ Raise Hand</button>
+                <button onClick={()=>window.location.reload()}>🔁 Reconnect</button>
+              </div>
+            </>
+          )}
+
+          <hr/>
+
+          <h3>Chat</h3>
+          <div className="chat-box">
+            <div className="chat-messages">
+              {chatMessages.map((m,i) => (
+                <div key={i} className="chat-line"><strong>{m.sender}</strong> <small>{new Date(m.timestamp).toLocaleTimeString()}</small>: {m.text}</div>
+              ))}
+            </div>
+            <div className="chat-input">
+              <input value={chatInput} onChange={(e)=>setChatInput(e.target.value)} onKeyDown={(e)=>e.key==='Enter' && sendChat()} />
+              <button onClick={sendChat}>Send</button>
+            </div>
+          </div>
+        </section>
+
+        {/* Middle column: screen + notepad */}
+        <section className="panel panel-center">
+          <h2>Teacher's Screen</h2>
+
+          <div id="student-screen-wrapper" className={`screen-wrapper ${isFullscreen ? 'fullscreen' : ''}`}>
+            <div className="screen-header">
+              <span>Teacher Screen</span>
+              <div className="screen-actions">
+                {role === 'student' && <button onClick={toggleFullscreen}>{isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</button>}
+                {screenSharingStatus === 'started' && <span className="live-dot">● LIVE</span>}
+              </div>
+            </div>
+
+            <canvas ref={studentCanvasRef} className="student-canvas" />
+            <div className="notes-overlay">
+              <h4>Notes</h4>
+              <div className="notes-content">
+                <div dangerouslySetInnerHTML={{ __html: (notepad || '<i>No notes yet</i>') }} />
+              </div>
+            </div>
+          </div>
+
+          <div className="panel-notepad">
+            <h3>Shared Notepad {role === 'teacher' ? '(Editable)' : '(Read-only)'}</h3>
+            <textarea value={notepad} onChange={(e)=>updateNotepad(e.target.value)} readOnly={role !== 'teacher'} placeholder="Teacher types lesson notes here..." />
+            {role === 'teacher' && <div className="hint">Notes auto-sync to students</div>}
+          </div>
+        </section>
+
+        {/* Right column: diagnostics / small */}
+        <section className="panel">
+          <h2>Diagnostics</h2>
+          <div className="diag-row"><strong>Role:</strong> {role || 'not joined'}</div>
+          <div className="diag-row"><strong>Connection:</strong> {connectionState}</div>
+          <div className="diag-row"><strong>Screen status:</strong> {screenSharingStatus}</div>
+
+          <h3>Quick Tips</h3>
+          <ul>
+            <li>Use low FPS (6) for stable LAN broadcast.</li>
+            <li>If students see notification but no screen, click Reconnect.</li>
+            <li>Teacher: if screen stops unexpectedly, restart share via browser prompt.</li>
+          </ul>
+        </section>
+      </main>
+
+      <footer className="app-footer">
+        Built for prototype — uses WebSocket frame broadcast. For large classes or audio, use WebRTC.
+      </footer>
+    </div>
+  );
+}
+
+export default App;
+/* client/src/App.css — 100% Offline-Safe, No External Dependencies */
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, sans-serif;
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  min-height: 100vh;
+  padding: 20px 0;
+}
+
+.container {
+  max-width: 1000px;
+  margin: 0 auto;
+  background: white;
+  border-radius: 20px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+  padding: 30px;
+  position: relative;
+}
+
+.header {
+  text-align: center;
+  margin-bottom: 30px;
+  padding-bottom: 20px;
+  border-bottom: 3px solid #f0f0f0;
+}
+
+.header h1 {
+  color: #2c3e50;
+  font-size: 2.5rem;
+  margin: 0;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+}
+
+.header p {
+  color: #7f8c8d;
+  margin: 10px 0 0;
+  font-size: 1.2rem;
+  font-weight: 500;
+}
+
+.input-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 15px;
+  margin-bottom: 30px;
+  padding: 30px;
+  background: #f8f9ff;
+  border-radius: 15px;
+  border: 2px dashed #b9c7ea;
+}
+
+.input-field {
+  padding: 15px 20px;
+  font-size: 1.1rem;
+  border: 3px solid #d1e0ff;
+  border-radius: 12px;
+  width: 300px;
+  text-align: center;
+  font-weight: 500;
+  transition: all 0.3s ease;
+  background: white;
+}
+
+.input-field:focus {
+  outline: none;
+  border-color: #667eea;
+  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
+}
+
+.btn {
+  padding: 14px 36px;
+  font-size: 1.2rem;
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  transition: all 0.25s ease;
+  text-transform: uppercase;
+  box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+}
+
+.btn:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 6px 20px rgba(0,0,0,0.15);
+}
+
+.btn:active {
+  transform: translateY(0);
+}
+
+.btn-student {
+  background: linear-gradient(135deg, #3498db, #2980b9);
+  color: white;
+}
+
+.btn-teacher {
+  background: linear-gradient(135deg, #9b59b6, #8e44ad);
+  color: white;
+}
+
+.status-box {
+  padding: 20px;
+  border-radius: 15px;
+  margin: 25px 0;
+  font-weight: 700;
+  text-align: center;
+  font-size: 1.2rem;
+  background: #e3f2fd;
+  color: #0d47a1;
+  border: 2px solid #90caf9;
+  box-shadow: inset 0 0 10px rgba(144, 202, 249, 0.3);
+}
+
+.status-teacher {
+  background: #f3e5f5;
+  color: #4a148c;
+  border: 2px solid #ce93d8;
+  box-shadow: inset 0 0 10px rgba(206, 147, 216, 0.3);
+}
+
+/* 🖥️ Screen Share */
+.screen-container {
+  margin: 30px 0;
+  text-align: center;
+  padding: 20px;
+  background: #2c3e50;
+  border-radius: 15px;
+  color: white;
+}
+
+.screen-container h3 {
+  color: white;
+  margin-bottom: 20px;
+  font-size: 1.4rem;
+}
+
+.screen-video {
+  width: 100%;
+  max-width: 800px;
+  height: auto;
+  border: 4px solid #3498db;
+  border-radius: 10px;
+  background: #000;
+  box-shadow: 0 0 20px rgba(52, 152, 219, 0.5);
+}
+
+/* 📝 Notepad */
+.notepad-container {
+  margin: 30px 0;
+}
+
+.notepad-container h3 {
+  text-align: center;
+  color: #2c3e50;
+  margin-bottom: 20px;
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.notepad {
+  width: 100%;
+  height: 200px;
+  padding: 20px;
+  font-family: 'Courier New', monospace;
+  font-size: 1.1rem;
+  line-height: 1.6;
+  border: 3px solid #e0e0e0;
+  border-radius: 12px;
+  resize: none;
+  background: #fafafa;
+  box-shadow: inset 0 0 10px rgba(0,0,0,0.05);
+  transition: border 0.3s ease;
+}
+
+.notepad:focus {
+  outline: none;
+  border-color: #667eea;
+  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
+}
+
+.notepad[readonly] {
+  background: #f9f9f9;
+  cursor: not-allowed;
+}
+
+/* 💬 Chat */
+.chat-container {
+  margin: 30px 0;
+}
+
+.chat-container h3 {
+  text-align: center;
+  color: #2c3e50;
+  margin-bottom: 20px;
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.chat-messages {
+  height: 250px;
+  overflow-y: auto;
+  border: 3px solid #e0e0e0;
+  padding: 20px;
+  margin-bottom: 20px;
+  border-radius: 12px;
+  background: #fafafa;
+  box-shadow: inset 0 0 10px rgba(0,0,0,0.05);
+}
+
+.chat-message {
+  padding: 12px 15px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: white;
+  border-left: 4px solid #667eea;
+  box-shadow: 0 2px 5px rgba(0,0,0,0.05);
+  font-size: 1rem;
+}
+
+.chat-message.empty {
+  text-align: center;
+  color: #95a5a6;
+  font-style: italic;
+  border-left: none;
+}
+
+.chat-message strong {
+  color: #2c3e50;
+  margin-right: 8px;
+}
+
+.chat-message small {
+  color: #95a5a6;
+  font-size: 0.85rem;
+}
+
+.chat-input-group {
+  display: flex;
+  gap: 10px;
+}
+
+.chat-input {
+  flex: 1;
+  padding: 15px;
+  border: 3px solid #e0e0e0;
+  border-radius: 12px;
+  font-size: 1.1rem;
+  transition: border 0.3s ease;
+}
+
+.chat-input:focus {
+  outline: none;
+  border-color: #667eea;
+  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
+}
+
+/* 👥 Student List */
+.student-list {
+  margin: 30px 0;
+  padding: 25px;
+  background: #f8f9fa;
+  border-radius: 15px;
+  border: 2px solid #e9ecef;
+}
+
+.student-list h3 {
+  color: #2c3e50;
+  margin-bottom: 20px;
+  text-align: center;
+  font-size: 1.5rem;
+}
+
+.empty-state {
+  text-align: center;
+  color: #95a5a6;
+  font-style: italic;
+  padding: 30px;
+  font-size: 1.1rem;
+}
+
+.student-item {
+  padding: 18px;
+  background: white;
+  border-left: 5px solid #f39c12;
+  margin: 15px 0;
+  border-radius: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  box-shadow: 0 3px 10px rgba(0,0,0,0.08);
+  transition: all 0.2s ease;
+}
+
+.student-item:hover {
+  transform: translateX(5px);
+  box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+}
+
+.student-name {
+  font-weight: 700;
+  color: #2c3e50;
+  font-size: 1.1rem;
+}
+
+.student-name small {
+  color: #95a5a6;
+  font-weight: 400;
+  font-size: 0.9rem;
+}
+
+.hand-raised {
+  background: #e74c3c;
+  color: white;
+  padding: 8px 16px;
+  border-radius: 20px;
+  font-weight: 700;
+  font-size: 0.9rem;
+  animation: pulse 1.5s infinite;
+  box-shadow: 0 0 10px rgba(231, 76, 60, 0.4);
+}
+
+@keyframes pulse {
+  0% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.7; transform: scale(1.05); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+/* Status Bar */
+.status-bar {
+  padding: 15px;
+  border-radius: 10px;
+  margin-top: 30px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 1.1rem;
+  background: #d4edda;
+  color: #155724;
+  border: 2px solid #c3e6cb;
+}
+
+.status-bar.warning {
+  background: #fff3cd;
+  color: #856404;
+  border-color: #ffeaa7;
+}
+
+.status-bar.error {
+  background: #f8d7da;
+  color: #721c24;
+  border-color: #f5c6cb;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .container {
+    margin: 10px;
+    padding: 20px;
+  }
+
+  .header h1 {
+    font-size: 2rem;
+  }
+
+  .input-field {
+    width: 90%;
+  }
+
+  .chat-messages {
+    height: 200px;
+  }
+
+  .notepad {
+    height: 150px;
+  }
+}
+/* client/src/App.css */
+:root{
+  --bg:#0f1724;
+  --panel:#0b1220;
+  --accent:#6ee7b7;
+  --muted:#9aa4b2;
+  --card:#0b1220;
+  --soft:#111827;
+  --glass: rgba(255,255,255,0.03);
+  color-scheme: dark;
+}
+*{box-sizing:border-box;font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;}
+body,html,#root{height:100%;margin:0;background:linear-gradient(180deg,#041022 0%, #071428 100%);color:#e6eef6}
+.app-root{max-width:1300px;margin:18px auto;padding:14px}
+.app-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.app-header h1{margin:0;font-size:20px}
+.header-meta span{font-size:13px;color:var(--muted)}
+
+.main-grid{display:grid;grid-template-columns: 300px 1fr 300px;gap:14px}
+.panel{background:var(--panel);padding:12px;border-radius:10px;box-shadow: 0 6px 18px rgba(2,6,23,0.6);min-height:220px}
+.panel-center{display:flex;flex-direction:column}
+.row{display:flex;flex-direction:column;margin-bottom:8px}
+.row input, .row textarea, .panel-notepad textarea{padding:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.04);background:var(--glass);color:#e6eef6}
+.button-row{display:flex;gap:8px}
+.button-row button{padding:8px 12px;border-radius:8px;border:none;background:var(--accent);color:#072224;font-weight:600;cursor:pointer}
+.students-list ul{list-style:none;padding:0;margin:6px 0}
+.students-list li{padding:6px 0;border-bottom:1px dashed rgba(255,255,255,0.02);font-size:14px}
+
+.chat-box{display:flex;flex-direction:column;gap:8px}
+.chat-messages{height:160px;overflow:auto;padding:8px;border-radius:6px;background:rgba(255,255,255,0.02)}
+.chat-line{margin-bottom:6px;font-size:13px}
+.chat-input{display:flex;gap:6px}
+.chat-input input{flex:1;padding:8px;border-radius:6px}
+.chat-input button{padding:8px 10px;border-radius:6px;border:none;background:#2b6cb0;color:white}
+
+.screen-wrapper{position:relative;background:#071427;border-radius:8px;padding:8px;min-height:220px;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start}
+.screen-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.screen-actions button{padding:6px 10px;border-radius:6px;border:none;background:#1f2937;color:#e6eef6}
+.live-dot{color:#f43f5e;font-weight:700;margin-left:8px}
+
+.student-canvas{width:100%;max-height:420px;border-radius:6px;background:#000;display:block;align-self:center;object-fit:contain}
+.notes-overlay{position:absolute;right:16px;bottom:16px;width:300px;max-height:60%;background:linear-gradient(180deg, rgba(10,14,18,0.6), rgba(6,9,12,0.6));padding:10px;border-radius:8px;overflow:auto;border:1px solid rgba(255,255,255,0.03)}
+.notes-overlay h4{margin:0 0 6px 0}
+.notes-content{font-size:13px;color:var(--muted)}
+
+/* notepad panel */
+.panel-notepad{margin-top:12px}
+.panel-notepad textarea{width:100%;height:120px;border-radius:8px;padding:8px;resize:vertical}
+.hint{font-size:12px;color:var(--muted);margin-top:6px}
+
+/* fullscreen mode */
+.screen-wrapper.fullscreen{
+  position:fixed;left:0;top:0;right:0;bottom:0;z-index:9999;padding:18px;background:#000;
+  display:flex;flex-direction:column;
+}
+.screen-wrapper.fullscreen .student-canvas{height:calc(100vh - 120px);max-height:none}
+.screen-wrapper.fullscreen .notes-overlay{right:24px;bottom:24px;opacity:0.95}
+
+/* footer */
+.app-footer{margin-top:12px;text-align:center;color:var(--muted);font-size:13px}
+
+/* responsiveness */
+@media (max-width:1000px){
+  .main-grid{grid-template-columns: 1fr;padding:0}
+  .panel{min-height:160px}
+  .notes-overlay{display:none}
+}
+

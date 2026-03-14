@@ -1,0 +1,38 @@
+instruction
+
+allways checks the working's before giving the output.
+try to understand better with request.
+allways ask before once generate.
+must be 100 % Working and quality should be high
+You have to active like a real pro developer.
+which includes more innovative ideas
+better analysis and research -> better result for the project.
+
+
+
+
+about the project: Smart dustbin
+
+its for the IT like high profile people. its manage the wastage and analyse the wastages, its also check the moisture presenting in the dustbin.
+i need a cpp code with html css js complete offline code with which embedded inside the cpp.
+
+
+products
+
+esp 32 as microcontroller
+
+i have 2 ultrasonic sensor as well 1 is enough to detect the level of wastage in top view of dustbin. ultrasonic sensor where present in the top of the dustbin lid.
+
+you have to create a full fledged and fast responsive website which host locally on the server from esp 32. to mobile or laptop.
+
+its have to maintain the calender like marking of filling level graph and periodically collection techinque. This Have to maintain the updation for every 30 sec once.
+
+in scenerio when lid open the ultrasonic sesor sense the infinite or excess distance then size of dustbin. its usually pointing down of the in vertical axis. while open its moves to horizontal axis. so at the time dustbin have to reading have to wait when its in vertical direction have to update.
+
+page have to maintain overloading as well.
+
+allows user to report via web about hazard or smells or even fungi growth.
+
+its detects the moisture with particular pin on esp32, 3v3 is get and give input to one pin in this circuit maitain small gab. which fill with moisture on waste while its detects the moisuture of the waste easily without any sensor  simple conduction to pin to detect.
+
+

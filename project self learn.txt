@@ -1,0 +1,29 @@
+ 
+my project is about to build a ground breaking learning platform.
+
+This must include the full fledged speakable ai based on user preference and their mindset.
+
+This platform primarly is going to teach the students and support the researchers, people who want to learn instead of memoraize.
+
+our platform is going to teach them based on logic , not only a text.
+
+every operation is mainly focused on voice,also allows the text and button based operation as well.
+
+this have a features to visulaize the theory and statements. which has access to open comments section to allows the ai to select the best suggested contents based on indivitual users. if creation is harder or well explained video is avail on free source.
+
+This is to make revalution in teaching. for eg: when person in front of other person when p1 teaches everything step by step with very high humanised conversation. p2 can easily makes understand everything better and in focused way
+
+this is about to build the 2 way conversation model in teaching and learning. for eg when p1 infornt of book, he is lazy and easily distracted with one notification of mobile. but same p2 infornt of the game he is fully active on that session. how that possible. same way we are going to build. We make more real conversation based system. in screen the visuals or videos are playing on there person focused and ai also focused on the video. if the person have any doubt on the particular senerio the friend name of the assistant can change according to the students friend name. even they can choose their friends own voice for this. have to build a model to convert the voice depth like parameter to change the system's voice.
+
+
+its foucused on fully personalized education system. so everything in this customisable and also its for the person to continue with the default setting of system as well.
+
+while teaching start from the hearing. we focused on voice ensure to add best voice assistant with most powerfull noise cancellation.
+
+
+ai model must be processed completly with voice. This can able to process voice itself.
+
+
+
+k@ank:~/Desktop/AiDevSpeaker
+$ pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121 optional now stop.
